@@ -1,0 +1,411 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openaudio</title>
+<style>
+  body { font: 16px system-ui, sans-serif; max-width: 560px; margin: 0 auto; padding: 16px; }
+  button { font: inherit; min-height: 48px; border-radius: 10px; border: 1px solid #888; padding: 8px 16px; cursor: pointer; touch-action: manipulation; }
+  #rec { width: 100%; min-height: 120px; font-size: 24px; }
+  #rec.on { background: #c62828; color: #fff; }
+  .row { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+  select { font: inherit; min-height: 48px; }
+  #list { list-style: none; padding: 0; }
+  #folder, #status, .hint { color: #777; overflow-wrap: anywhere; }
+  li button { width: 100%; text-align: left; margin: 3px 0; overflow-wrap: anywhere; }
+  :root { --accent: #f9a825; --on-accent: #000; }
+  body.cont { --accent: #1e88e5; --on-accent: #fff; }
+  #now { border: 2px solid var(--accent); border-radius: 10px; padding: 10px 12px; margin: 12px 0; overflow-wrap: anywhere; }
+  #badge { display: inline-block; background: var(--accent); color: var(--on-accent); border-radius: 6px; padding: 2px 8px; font-weight: 700; margin-right: 8px; }
+  #state { font-weight: 700; }
+  #track { font-size: 20px; margin-top: 6px; }
+  li.current button { border: 2px solid var(--accent); border-left-width: 10px; font-weight: 700; }
+  audio { width: 100%; }
+  dialog { border-radius: 12px; max-width: min(440px, 90vw); overflow-wrap: anywhere; }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  #which { font-weight: 700; }
+  #newname { font: inherit; min-height: 48px; width: min(300px, 60vw); }
+  #problem { color: #e53935; }
+  #yes { background: #c62828; color: #fff; }
+  :root { color-scheme: light dark; }
+</style>
+<div id="folder"></div>
+<p><button id="rec">● Record</button></p>
+<div id="now">
+  <span id="badge"></span><span id="state"></span>
+  <div id="track"></div>
+</div>
+<div class="row">
+  <button id="all">▶ Play all</button>
+  <button id="stop">■ Stop playing</button>
+  <label><input type="checkbox" id="auto"> play all after recording</label>
+  <label><input type="checkbox" id="cont"> continue to next</label>
+  <label>sort <select id="sort">
+    <option value="date">by date (oldest first)</option>
+    <option value="name">by name</option>
+  </select></label>
+</div>
+<div id="status">Click Record or press R.</div>
+<audio id="player" controls></audio>
+<div class="row">
+  <button id="prev" aria-label="Previous page">◀</button>
+  <select id="pages" aria-label="Page"></select>
+  <button id="next" aria-label="Next page">▶</button>
+</div>
+<div class="hint">Keys: 1–9 and 0 (= 10th) play from this page · ← → page · ↑ ↓ previous / next recording · R record / stop · Space play / pause · Enter replay · - / + slower / faster · C continue to next · N rename · S sort · Delete, then Enter, to delete</div>
+<ol id="list"></ol>
+<dialog id="rename">
+  <p>Rename recording</p>
+  <div class="row"><input id="newname" aria-label="New name" autocomplete="off" spellcheck="false"><span id="ext"></span></div>
+  <p id="problem" role="alert"></p>
+  <div class="row">
+    <button id="save">Save (Enter)</button>
+    <button id="keep">Cancel (Esc)</button>
+  </div>
+</dialog>
+<dialog id="confirm">
+  <p>Move this recording to the Trash?</p>
+  <p id="which"></p>
+  <div class="row">
+    <button id="yes">Delete (Enter)</button>
+    <button id="no">Cancel (Esc)</button>
+  </div>
+</dialog>
+<script>
+const $ = (id) => document.getElementById(id);
+const dir = new URLSearchParams(location.search).get('dir') || '';
+const api = (route, extra) => route + '?' + new URLSearchParams({ dir, ...extra });
+const PER_PAGE = 10;
+// cur is the selected recording and stays put; the "continue to next" box is the only playback state
+let files = [], cur = -1, loaded = '', recorder = null, busy = false, page = 0;
+
+async function refresh() {
+  const r = await fetch(api('/_list'));
+  if (!r.ok) { $('status').textContent = 'Folder not found.'; return; }
+  const data = await r.json();
+  const selected = files[cur];
+  files = data.files; // arrives sorted by name
+  modified = data.modified;
+  sortFiles();
+  cur = files.indexOf(selected);
+  $('folder').textContent = data.folder;
+  render();
+}
+
+// by date is oldest first, and renaming does not move a recording
+let modified = {};
+function sortFiles() {
+  files.sort();
+  if ($('sort').value === 'date') files.sort((a, b) => modified[a] - modified[b]);
+}
+
+function changeSort(by) {
+  $('sort').value = by;
+  localStorage.setItem('openaudio-sort', by);
+  const selected = files[cur];
+  sortFiles();
+  cur = files.indexOf(selected);
+  if (cur >= 0) page = Math.floor(cur / PER_PAGE);
+  render();
+  $('status').textContent = 'Sorted by ' + (by === 'date' ? 'date, oldest first' : 'name');
+}
+
+const pageCount = () => Math.max(1, Math.ceil(files.length / PER_PAGE));
+
+function render() {
+  page = Math.min(Math.max(page, 0), pageCount() - 1);
+  const first = page * PER_PAGE;
+  $('list').replaceChildren(...files.slice(first, first + PER_PAGE).map((name, slot) => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.dataset.label = '[' + ((slot + 1) % PER_PAGE) + ']  ' + (first + slot + 1) + '. ' + name;
+    b.onclick = () => play(first + slot);
+    li.append(b);
+    return li;
+  }));
+  $('pages').replaceChildren(...Array.from({ length: pageCount() }, (_, p) => new Option(
+    'Page ' + (p + 1) + ' of ' + pageCount() + (files.length ? ' (' + (p * PER_PAGE + 1) + '–' + Math.min((p + 1) * PER_PAGE, files.length) + ')' : ''), p)));
+  $('pages').value = page;
+  $('prev').disabled = page === 0;
+  $('next').disabled = page === pageCount() - 1;
+  paint();
+}
+
+function goToPage(p) { page = p; render(); }
+
+// everything that shows where we are is drawn here
+function paint() {
+  const p = $('player'), cont = $('cont').checked, playing = !p.paused && !p.ended;
+  const icon = playing ? '▶' : p.currentTime > 0 && !p.ended ? '❚❚' : '■';
+  document.body.classList.toggle('cont', cont);
+  $('badge').textContent = cont ? 'CONTINUE ↓' : 'ONE';
+  $('state').textContent = recorder ? (recorder.state === 'paused' ? '❚❚ Recording paused' : '● Recording')
+    : cur < 0 ? 'Nothing selected' : icon + ' ' + { '▶': 'Playing', '❚❚': 'Paused', '■': 'Stopped' }[icon];
+  $('track').textContent = recorder ? 'New recording'
+    : cur < 0 ? '' : (cur + 1) + ' of ' + files.length + ' · ' + files[cur] + (p.playbackRate === 1 ? '' : ' · ' + p.playbackRate + '×');
+  [...$('list').children].forEach((li, i) => {
+    const on = page * PER_PAGE + i === cur, b = li.firstChild;
+    li.classList.toggle('current', on);
+    b.textContent = (on ? icon + ' ' : '') + b.dataset.label;
+    b.setAttribute('aria-current', on);
+  });
+}
+
+function play(i) {
+  if (recorder || i < 0 || i >= files.length) return;
+  cur = i; loaded = files[i];
+  $('player').src = api('/_file', { name: loaded });
+  $('status').textContent = '';
+  goToPage(Math.floor(i / PER_PAGE));
+  $('player').play().catch((e) => { if (e.name !== 'AbortError') $('status').textContent = 'Cannot play: ' + e.message; });
+}
+
+function playAll() { $('cont').checked = true; play(0); }
+
+// stop and rewind, keeping the selection
+function stopPlaying() { $('player').pause(); if ($('player').currentTime) $('player').currentTime = 0; paint(); }
+
+const playNext = () => { if ($('cont').checked && cur >= 0 && cur < files.length - 1) play(cur + 1); else paint(); };
+$('player').onended = playNext;
+$('player').onerror = playNext; // skip a broken file when continuing
+for (const type of ['play', 'pause', 'seeked', 'ratechange']) $('player').addEventListener(type, paint);
+
+async function toggleRecord() {
+  if (busy) return;
+  if (recorder) { busy = true; recorder.stop(); return; }
+  busy = true;
+  stopPlaying();
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = [], rec = new MediaRecorder(stream);
+    rec.ondataavailable = (e) => chunks.push(e.data);
+    rec.onstop = () => save(stream, new Blob(chunks, { type: rec.mimeType }));
+    rec.start();
+    recorder = rec;
+    $('rec').textContent = '■ Stop recording';
+    $('rec').classList.add('on');
+    $('status').textContent = 'Space pauses, R stops.';
+    paint();
+  } catch (e) {
+    $('status').textContent = 'Microphone unavailable: ' + e.message;
+  }
+  busy = false;
+}
+
+async function save(stream, blob) {
+  stream.getTracks().forEach((t) => t.stop());
+  recorder = null;
+  $('rec').textContent = '● Record';
+  $('rec').classList.remove('on');
+  $('status').textContent = 'Saving…';
+  paint();
+  try {
+    const r = await fetch(api('/_record'), { method: 'POST', headers: { 'Content-Type': blob.type }, body: blob });
+    if (!r.ok) throw new Error('server said ' + r.status);
+    const { name } = await r.json();
+    await refresh();
+    $('status').textContent = 'Saved ' + name;
+    cur = files.indexOf(name);
+    goToPage(Math.floor(cur / PER_PAGE));
+    if ($('auto').checked) playAll();
+    $('status').textContent = 'Saved ' + name;
+  } catch (e) {
+    // keep the take: offer it as a download instead of losing it
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'unsaved-recording';
+    a.textContent = 'download it';
+    $('status').replaceChildren('Could not save (' + e.message + '), ', a);
+  }
+  busy = false;
+}
+
+$('rec').onclick = toggleRecord;
+$('all').onclick = playAll;
+$('stop').onclick = stopPlaying;
+$('cont').onchange = paint;
+$('sort').value = localStorage.getItem('openaudio-sort') === 'name' ? 'name' : 'date';
+$('sort').onchange = () => { changeSort($('sort').value); $('sort').blur(); };
+$('prev').onclick = () => goToPage(page - 1);
+$('next').onclick = () => goToPage(page + 1);
+$('pages').onchange = () => { goToPage(Number($('pages').value)); $('pages').blur(); };
+
+// Delete asks first: Enter confirms, Esc cancels
+let doomed = ''; // the name shown in the dialog
+function askDelete() {
+  if (recorder || busy || cur < 0) return;
+  stopPlaying(); // so "continue" cannot move on behind the dialog
+  doomed = files[cur];
+  $('which').textContent = (cur + 1) + '. ' + doomed;
+  $('confirm').showModal();
+  $('yes').focus();
+}
+
+async function deleteDoomed() {
+  $('confirm').close();
+  const name = doomed;
+  busy = true;
+  try {
+    const r = await fetch(api('/_delete', { name }), { method: 'POST' });
+    if (!r.ok) throw new Error('server said ' + r.status);
+    const at = files.indexOf(name);
+    $('player').removeAttribute('src');
+    $('player').load();
+    loaded = '';
+    await refresh();
+    cur = Math.min(at, files.length - 1); // the one that moved into its place
+    if (cur >= 0) page = Math.floor(cur / PER_PAGE);
+    render();
+    $('status').textContent = 'Moved ' + name + ' to Trash';
+  } catch (e) {
+    $('status').textContent = 'Could not delete (' + e.message + ')';
+  }
+  busy = false;
+}
+$('yes').onclick = deleteDoomed;
+$('no').onclick = () => $('confirm').close();
+
+// N renames the selected recording; the extension is kept
+let renaming = ''; // the file shown in the dialog
+function askRename() {
+  if (recorder || busy || cur < 0) return;
+  stopPlaying();
+  renaming = files[cur];
+  const dot = renaming.lastIndexOf('.');
+  $('newname').value = renaming.slice(0, dot);
+  $('ext').textContent = renaming.slice(dot);
+  $('problem').textContent = '';
+  $('rename').showModal();
+  $('newname').select();
+}
+
+async function saveName() {
+  if (busy) return;
+  const to = $('newname').value.trim();
+  if (to + $('ext').textContent === renaming) { $('rename').close(); return; }
+  busy = true;
+  try {
+    const r = await fetch(api('/_rename', { name: renaming, to }), { method: 'POST' });
+    if (r.status === 409) throw new Error('That name is already taken.');
+    if (r.status === 400) throw new Error('That name is not allowed.');
+    if (!r.ok) throw new Error('Could not rename (server said ' + r.status + ').');
+    const { name } = await r.json();
+    $('rename').close();
+    $('player').removeAttribute('src');
+    $('player').load();
+    loaded = '';
+    await refresh();
+    cur = files.indexOf(name); // the list is sorted by name, so it may have moved
+    if (cur >= 0) page = Math.floor(cur / PER_PAGE);
+    render();
+    $('status').textContent = 'Renamed to ' + name;
+  } catch (e) {
+    $('problem').textContent = e.message; // stay open so the name can be fixed
+  }
+  busy = false;
+}
+$('save').onclick = saveName;
+$('keep').onclick = () => $('rename').close();
+
+// previous / next recording, starting from the visible page when nothing is selected
+function step(by) {
+  if (!files.length) return;
+  const i = cur < 0 ? page * PER_PAGE : cur + by;
+  play(Math.min(Math.max(i, 0), files.length - 1));
+}
+
+// Space: pause / resume the recording while recording, otherwise the playback
+function togglePause() {
+  const p = $('player');
+  if (recorder) {
+    if (recorder.state === 'recording') recorder.pause();
+    else if (recorder.state === 'paused') recorder.resume();
+    paint();
+  } else if (cur < 0) {
+    play(page * PER_PAGE);
+  } else if (loaded !== files[cur]) {
+    play(cur); // selected but not loaded yet, e.g. a new recording
+  } else if (p.paused) {
+    goToPage(Math.floor(cur / PER_PAGE));
+    p.play(); // resumes, or replays one that has finished
+  } else {
+    p.pause();
+  }
+}
+
+// playback speed in steps of 0.1; defaultPlaybackRate keeps it when the next file loads
+function changeSpeed(by) {
+  const p = $('player');
+  const rate = Math.min(3, Math.max(0.5, Math.round((p.playbackRate + by) * 10) / 10));
+  p.defaultPlaybackRate = p.playbackRate = rate;
+  $('status').textContent = 'Speed ' + rate + '×';
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return; // leave browser shortcuts (and zoom) alone
+  if ($('rename').open) { // typing: no shortcuts, just Enter here (Esc and Tab work by themselves)
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { // not while an input method is composing
+      e.preventDefault();
+      if (!e.repeat) (document.activeElement === $('keep') ? $('keep') : $('save')).click();
+    }
+    return;
+  }
+  if ($('confirm').open) { // only Enter, Esc and Tab do anything while asking
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!e.repeat) (document.activeElement === $('no') ? $('no') : $('yes')).click();
+    } else if (e.key !== 'Escape' && e.key !== 'Tab') {
+      e.preventDefault();
+    }
+    return;
+  }
+  const speed = { '+': 0.1, '=': 0.1, '-': -0.1, '_': -0.1 }[e.key]; // + usually needs Shift
+  if (speed) { e.preventDefault(); changeSpeed(speed); return; }
+  if (e.shiftKey) return;
+  if (e.key === 'Enter') { // play the selected recording again from the start
+    e.preventDefault(); // so a focused button is not clicked as well
+    if (!e.repeat) play(cur < 0 ? page * PER_PAGE : cur);
+    return;
+  }
+  if (e.key === 'Backspace' || e.key === 'Delete') { // the Mac "delete" key sends Backspace
+    e.preventDefault();
+    if (!e.repeat) askDelete();
+    return;
+  }
+  if (e.code === 'KeyN') {
+    e.preventDefault(); // so the n is not typed into the box
+    if (!e.repeat) askRename();
+    return;
+  }
+  if (e.code === 'KeyS') {
+    e.preventDefault();
+    if (!e.repeat) changeSort($('sort').value === 'date' ? 'name' : 'date');
+    return;
+  }
+  if (e.code === 'KeyC') {
+    e.preventDefault();
+    if (!e.repeat) {
+      $('cont').checked = !$('cont').checked;
+      paint();
+    }
+    return;
+  }
+  const arrows = { ArrowLeft: () => goToPage(page - 1), ArrowRight: () => goToPage(page + 1),
+                   ArrowUp: () => step(-1), ArrowDown: () => step(1) };
+  if (e.code === 'Space') {
+    e.preventDefault(); // stops Space from also clicking the focused button or audio control
+    e.stopPropagation();
+    if (!e.repeat) togglePause();
+  } else if (e.code === 'KeyR') {
+    e.preventDefault();
+    if (!e.repeat) toggleRecord();
+  } else if (arrows[e.key]) {
+    e.preventDefault();
+    arrows[e.key]();
+  } else if (/^[0-9]$/.test(e.key) && !e.repeat) {
+    e.preventDefault();
+    const i = page * PER_PAGE + (Number(e.key) || PER_PAGE) - 1; // 0 is the 10th
+    play(i);
+  }
+}, true); // capture, so a focused audio control does not toggle a second time
+document.addEventListener('keyup', (e) => { if (e.code === 'Space' && !$('rename').open) { e.preventDefault(); e.stopPropagation(); } }, true);
+refresh();
+</script>
